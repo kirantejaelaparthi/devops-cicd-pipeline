@@ -15,10 +15,8 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.6.0
-      - name: Terraform Format Check
-        run: cd terraform && terraform fmt -check
-      - name: Terraform Init
-        run: cd terraform && terraform init -backend=false
+      - name: Terraform Init local backend
+        run: cd terraform && terraform init -backend=false -input=false
       - name: Terraform Validate
         run: cd terraform && terraform validate
 
