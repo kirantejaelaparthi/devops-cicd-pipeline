@@ -1,0 +1,190 @@
+// ============================================================
+// Jenkinsfile — CI/CD Pipeline
+// Project: DevOps Portfolio — Elaparthi Kiran Teja
+// ============================================================
+
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION      = 'ap-south-1'
+        ECR_REPO        = credentials('ecr-repo-url')       // set in Jenkins credentials
+        IMAGE_NAME      = 'devops-kiran-app'
+        IMAGE_TAG       = "${BUILD_NUMBER}"
+        SONAR_HOST      = 'http://your-sonarqube-server:9000'
+        EKS_CLUSTER     = 'devops-kiran-cluster'
+        K8S_DEPLOYMENT  = 'devops-app'
+        K8S_CONTAINER   = 'devops-app'
+    }
+
+    tools {
+        maven 'Maven-3.9'
+        jdk   'JDK-17'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo '==> Checking out source code...'
+                checkout scm
+                sh 'git log --oneline -5'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo '==> Building with Maven...'
+                dir('app') {
+                    sh 'mvn clean package -DskipTests -B'
+                }
+            }
+            post {
+                success { echo 'Build SUCCESS' }
+                failure { echo 'Build FAILED' }
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                echo '==> Running unit tests...'
+                dir('app') {
+                    sh 'mvn test -B'
+                }
+            }
+            post {
+                always {
+                    junit 'app/target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        stage('Code Quality — SonarQube') {
+            steps {
+                echo '==> Running SonarQube analysis...'
+                withSonarQubeEnv('SonarQube') {
+                    dir('app') {
+                        sh """
+                            mvn sonar:sonar \
+                                -Dsonar.projectKey=devops-portfolio \
+                                -Dsonar.host.url=${SONAR_HOST} \
+                                -B
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                echo '==> Checking SonarQube Quality Gate...'
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                echo '==> Building Docker image...'
+                dir('app') {
+                    sh """
+                        docker build \
+                            -t ${IMAGE_NAME}:${IMAGE_TAG} \
+                            -t ${IMAGE_NAME}:latest \
+                            .
+                    """
+                }
+            }
+        }
+
+        stage('Security Scan — Trivy') {
+            steps {
+                echo '==> Running Trivy vulnerability scan...'
+                sh """
+                    trivy image \
+                        --exit-code 1 \
+                        --severity HIGH,CRITICAL \
+                        --no-progress \
+                        ${IMAGE_NAME}:${IMAGE_TAG}
+                """
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                echo '==> Pushing image to AWS ECR...'
+                withCredentials([string(credentialsId: 'aws-account-id', variable: 'AWS_ACCOUNT_ID')]) {
+                    sh """
+                        aws ecr get-login-password --region ${AWS_REGION} \
+                            | docker login --username AWS --password-stdin \
+                              ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+
+                        docker tag ${IMAGE_NAME}:${IMAGE_TAG} \
+                            ${ECR_REPO}/${IMAGE_NAME}:${IMAGE_TAG}
+
+                        docker tag ${IMAGE_NAME}:${IMAGE_TAG} \
+                            ${ECR_REPO}/${IMAGE_NAME}:latest
+
+                        docker push ${ECR_REPO}/${IMAGE_NAME}:${IMAGE_TAG}
+                        docker push ${ECR_REPO}/${IMAGE_NAME}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Deploy to EKS') {
+            steps {
+                echo '==> Deploying to Kubernetes (EKS)...'
+                withCredentials([string(credentialsId: 'aws-account-id', variable: 'AWS_ACCOUNT_ID')]) {
+                    sh """
+                        aws eks update-kubeconfig \
+                            --name ${EKS_CLUSTER} \
+                            --region ${AWS_REGION}
+
+                        kubectl set image deployment/${K8S_DEPLOYMENT} \
+                            ${K8S_CONTAINER}=${ECR_REPO}/${IMAGE_NAME}:${IMAGE_TAG} \
+                            --record
+
+                        kubectl rollout status deployment/${K8S_DEPLOYMENT} \
+                            --timeout=180s
+                    """
+                }
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                echo '==> Running smoke test on deployed app...'
+                sh """
+                    APP_URL=\$(kubectl get svc devops-app-service \
+                        -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+                    sleep 15
+
+                    STATUS=\$(curl -s -o /dev/null -w "%{http_code}" http://\$APP_URL/health)
+
+                    if [ "\$STATUS" = "200" ]; then
+                        echo "Smoke test PASSED — HTTP \$STATUS"
+                    else
+                        echo "Smoke test FAILED — HTTP \$STATUS"
+                        exit 1
+                    fi
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Pipeline SUCCEEDED — Build #${BUILD_NUMBER} deployed successfully"
+        }
+        failure {
+            echo "Pipeline FAILED — Build #${BUILD_NUMBER}"
+        }
+        always {
+            sh 'docker rmi ${IMAGE_NAME}:${IMAGE_TAG} || true'
+            cleanWs()
+        }
+    }
+}
